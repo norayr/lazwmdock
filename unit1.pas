@@ -89,9 +89,9 @@ begin
   dpy := GDK_DISPLAY_XDISPLAY(gdk_display_get_default);
   win := gdk_x11_drawable_get_xid(widget^.window);
 
-  { Give Window Maker / xprop a stable class/name to identify. }
+  { Important for Window Maker: class must be DockApp for GTK-style dockapp recognition. }
   resName := 'lazdock';
-  resClass := 'LazDock';
+  resClass := 'DockApp';
   classHint.res_name := PChar(resName);
   classHint.res_class := PChar(resClass);
   XSetClassHint(dpy, win, @classHint);
