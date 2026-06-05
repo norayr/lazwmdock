@@ -5,18 +5,19 @@ unit Unit1;
 interface
 
 uses
-  Classes, SysUtils, Forms, Controls, Graphics, Dialogs;
+  Classes, SysUtils, Forms, Controls, Graphics, Dialogs, ExtCtrls, Math;
 
 type
-  { TForm1 }
-
   TForm1 = class(TForm)
     procedure FormCreate(Sender: TObject);
     procedure FormShow(Sender: TObject);
   private
     FDockDragging: Boolean;
     DragDX, DragDY: Integer;
-    FIconFile: String;
+    FTick: Integer;
+    FTimer: TTimer;
+    FBmp: TBitmap;
+    FPixbuf: Pointer;           // PGdkPixbuf, kept as Pointer outside {$IFDEF}
 
     procedure DockMouseDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
@@ -24,6 +25,10 @@ type
     procedure DockMouseUp(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
     procedure DockPaint(Sender: TObject);
+    procedure DockTimer(Sender: TObject);
+
+    procedure DrawDockBitmap;
+    procedure UpdateGtkDockIcon;
   public
   end;
 
@@ -34,35 +39,12 @@ implementation
 
 {$IFDEF LCLGTK2}
 uses
-  gtk2, gdk2, gdk2x, x, xlib, xatom, xutil;
+  gtk2, gdk2, gdk2x, glib2, gdk2pixbuf, x, xlib, xatom, xutil;
 {$ENDIF}
 
 {$R *.lfm}
 
-procedure BuildDockBitmap(Bmp: TBitmap; const LabelText: String);
-begin
-  Bmp.SetSize(64, 64);
-
-  Bmp.Canvas.Brush.Color := clBlack;
-  Bmp.Canvas.FillRect(0, 0, 64, 64);
-
-  Bmp.Canvas.Pen.Color := clLime;
-  Bmp.Canvas.Rectangle(2, 2, 62, 62);
-  Bmp.Canvas.Rectangle(3, 3, 61, 61);
-
-  Bmp.Canvas.Pen.Color := clWhite;
-  Bmp.Canvas.Line(12, 32, 52, 32);
-  Bmp.Canvas.Line(32, 12, 32, 52);
-
-  Bmp.Canvas.Font.Color := clWhite;
-  Bmp.Canvas.Brush.Style := bsClear;
-  Bmp.Canvas.TextOut(8, 48, LabelText);
-  Bmp.Canvas.Brush.Style := bsSolid;
-end;
-
 procedure TForm1.FormCreate(Sender: TObject);
-var
-  Bmp: TBitmap;
 begin
   BorderStyle := bsNone;
   Width := 64;
@@ -73,57 +55,164 @@ begin
   Constraints.MinHeight := 64;
   Constraints.MaxHeight := 64;
 
-  Color := clBlack;
+  FBmp := TBitmap.Create;
+  FBmp.SetSize(64, 64);
+  FPixbuf := nil;
 
-  { Keep these connected in code, not in the Object Inspector. }
   OnMouseDown := @DockMouseDown;
   OnMouseMove := @DockMouseMove;
   OnMouseUp := @DockMouseUp;
   OnPaint := @DockPaint;
 
-  { Build the icon with Lazarus drawing primitives.  We save it to BMP,
-    then ask GTK/GdkPixbuf to use it as the real X11 application icon.
-    Window Maker's Dock currently shows the appicon, not the form surface. }
-  Bmp := TBitmap.Create;
-  try
-    BuildDockBitmap(Bmp, 'dock');
-    FIconFile := GetTempDir(False) + DirectorySeparator + 'lazdock-icon.bmp';
-    Bmp.SaveToFile(FIconFile);
+  DrawDockBitmap;
 
-    { Also try the normal LCL icon path.  The GTK direct path below is the
-      more important one, but this is harmless. }
-    Application.Icon.Assign(Bmp);
-    Self.Icon.Assign(Bmp);
-  finally
-    Bmp.Free;
+  FTimer := TTimer.Create(Self);
+  FTimer.Interval := 100;       // 10 fps test animation
+  FTimer.OnTimer := @DockTimer;
+  FTimer.Enabled := True;
+end;
+
+procedure TForm1.FormShow(Sender: TObject);
+{$IFDEF LCLGTK2}
+var
+  dpy: PDisplay;
+  win: TWindow;
+  atomWindowType, atomDock: TAtom;
+  atomState, atomSticky: TAtom;
+  layerAtom: TAtom;
+  layer: LongInt;
+  widget: PGtkWidget;
+  classHint: TXClassHint;
+  resName, resClass: AnsiString;
+begin
+  widget := PGtkWidget(Self.Handle);
+  gtk_widget_realize(widget);
+
+  dpy := GDK_DISPLAY_XDISPLAY(gdk_display_get_default);
+  win := GDK_WINDOW_XWINDOW(widget^.window);
+
+  // This is the magic that made Window Maker swallow it.
+  resName := 'lazdock';
+  resClass := 'DockApp';
+  classHint.res_name := PChar(resName);
+  classHint.res_class := PChar(resClass);
+  XSetClassHint(dpy, win, @classHint);
+  XStoreName(dpy, win, 'lazdock');
+
+  // The earlier GTK/EWMH hints. They are harmless/useful for the free window case.
+  atomWindowType := XInternAtom(dpy, '_NET_WM_WINDOW_TYPE', False);
+  atomDock := XInternAtom(dpy, '_NET_WM_WINDOW_TYPE_DOCK', False);
+  XChangeProperty(dpy, win, atomWindowType, XA_ATOM, 32,
+                  PropModeReplace, @atomDock, 1);
+
+  atomState := XInternAtom(dpy, '_NET_WM_STATE', False);
+  atomSticky := XInternAtom(dpy, '_NET_WM_STATE_STICKY', False);
+  XChangeProperty(dpy, win, atomState, XA_ATOM, 32,
+                  PropModeReplace, @atomSticky, 1);
+
+  layerAtom := XInternAtom(dpy, '_WIN_LAYER', False);
+  layer := 6;
+  XChangeProperty(dpy, win, layerAtom, XA_CARDINAL, 32,
+                  PropModeReplace, @layer, 1);
+
+  UpdateGtkDockIcon;
+  XFlush(dpy);
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
+
+procedure TForm1.DrawDockBitmap;
+var
+  cx, cy: Integer;
+  ang: Double;
+  x2, y2: Integer;
+begin
+  FBmp.Canvas.Brush.Color := clBlack;
+  FBmp.Canvas.FillRect(0, 0, 64, 64);
+
+  FBmp.Canvas.Pen.Color := clLime;
+  FBmp.Canvas.Rectangle(2, 2, 62, 62);
+
+  FBmp.Canvas.Font.Color := clWhite;
+  FBmp.Canvas.TextOut(8, 47, 'dock');
+
+  // simple animation: rotating hand
+  cx := 32;
+  cy := 28;
+  ang := (FTick mod 60) * 2 * Pi / 60.0;
+  x2 := cx + Round(Cos(ang) * 20);
+  y2 := cy + Round(Sin(ang) * 20);
+
+  FBmp.Canvas.Pen.Color := clYellow;
+  FBmp.Canvas.Line(cx, cy, x2, y2);
+
+  FBmp.Canvas.Brush.Color := clRed;
+  FBmp.Canvas.Ellipse(cx - 2, cy - 2, cx + 3, cy + 3);
+end;
+
+procedure TForm1.UpdateGtkDockIcon;
+{$IFDEF LCLGTK2}
+var
+  xPos, yPos: Integer;
+  c: TColor;
+  rgb: LongInt;
+  pixbuf: PGdkPixbuf;
+  pixels: Pguchar;
+  row: PByte;
+  rowstride: LongInt;
+  widget: PGtkWidget;
+begin
+  // Create the GdkPixbuf once. It owns its pixel buffer.
+  // Each timer tick we overwrite its pixels from our Lazarus TBitmap.Canvas.
+  if FPixbuf = nil then
+    FPixbuf := gdk_pixbuf_new(GDK_COLORSPACE_RGB, True, 8, 64, 64);
+
+  if FPixbuf = nil then
+    Exit;
+
+  pixbuf := PGdkPixbuf(FPixbuf);
+  pixels := gdk_pixbuf_get_pixels(pixbuf);
+  rowstride := gdk_pixbuf_get_rowstride(pixbuf);
+
+  // Convert Lazarus Canvas pixels to RGBA bytes for GdkPixbuf.
+  // This is intentionally simple. For faster animation, replace Canvas.Pixels
+  // with ScanLine later, but 64x64 is small enough for this test.
+  for yPos := 0 to 63 do
+  begin
+    row := PByte(PtrUInt(pixels) + PtrUInt(yPos * rowstride));
+    for xPos := 0 to 63 do
+    begin
+      c := ColorToRGB(FBmp.Canvas.Pixels[xPos, yPos]);
+      rgb := c;
+      row[xPos * 4 + 0] := Byte(rgb and $ff);          // R
+      row[xPos * 4 + 1] := Byte((rgb shr 8) and $ff);  // G
+      row[xPos * 4 + 2] := Byte((rgb shr 16) and $ff); // B
+      row[xPos * 4 + 3] := $ff;                        // A
+    end;
   end;
 
-  {$IFDEF LCLGTK2}
-  { Important: this forces the GTK widget to exist before Window Maker decides
-    which appicon to use.  We then set the GTK window icon directly. }
-  if FIconFile <> '' then
-    gtk_window_set_icon_from_file(GTK_WINDOW(PGtkWidget(Self.Handle)),
-      PChar(FIconFile), nil);
-  {$ENDIF}
+  widget := PGtkWidget(Self.Handle);
+  gtk_window_set_icon(PGtkWindow(widget), pixbuf);
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
+
+procedure TForm1.DockTimer(Sender: TObject);
+begin
+  Inc(FTick);
+  DrawDockBitmap;
+  UpdateGtkDockIcon;
+  Invalidate;
 end;
 
 procedure TForm1.DockPaint(Sender: TObject);
 begin
-  Canvas.Brush.Color := clBlack;
-  Canvas.FillRect(0, 0, 64, 64);
-
-  Canvas.Pen.Color := clLime;
-  Canvas.Rectangle(2, 2, 62, 62);
-  Canvas.Rectangle(3, 3, 61, 61);
-
-  Canvas.Pen.Color := clWhite;
-  Canvas.Line(12, 32, 52, 32);
-  Canvas.Line(32, 12, 32, 52);
-
-  Canvas.Font.Color := clWhite;
-  Canvas.Brush.Style := bsClear;
-  Canvas.TextOut(8, 48, 'form');
-  Canvas.Brush.Style := bsSolid;
+  if Assigned(FBmp) then
+    Canvas.Draw(0, 0, FBmp);
 end;
 
 procedure TForm1.DockMouseDown(Sender: TObject; Button: TMouseButton;
@@ -151,65 +240,6 @@ procedure TForm1.DockMouseUp(Sender: TObject; Button: TMouseButton;
 begin
   if Button = mbLeft then
     FDockDragging := False;
-end;
-
-{$IFDEF LCLGTK2}
-
-procedure InstallDockHints(AForm: TForm1);
-var
-  dpy: PDisplay;
-  win: TWindow;
-  atomWindowType, atomDock: TAtom;
-  atomState, atomSticky: TAtom;
-  layerAtom: TAtom;
-  layer: LongInt;
-  widget: PGtkWidget;
-  classHint: TXClassHint;
-  resName, resClass: AnsiString;
-begin
-  widget := PGtkWidget(AForm.Handle);
-  gtk_widget_realize(widget);
-
-  { Re-apply the GTK window icon as late as possible too. }
-  if AForm.FIconFile <> '' then
-    gtk_window_set_icon_from_file(GTK_WINDOW(widget), PChar(AForm.FIconFile), nil);
-
-  dpy := GDK_DISPLAY_XDISPLAY(gdk_display_get_default);
-  win := GDK_WINDOW_XWINDOW(widget^.window);
-
-  { This is the bit that made Window Maker swallow the app. }
-  resName := 'lazdock';
-  resClass := 'DockApp';
-  classHint.res_name := PChar(resName);
-  classHint.res_class := PChar(resClass);
-  XSetClassHint(dpy, win, @classHint);
-  XStoreName(dpy, win, 'lazdock');
-
-  atomWindowType := XInternAtom(dpy, '_NET_WM_WINDOW_TYPE', False);
-  atomDock := XInternAtom(dpy, '_NET_WM_WINDOW_TYPE_DOCK', False);
-  XChangeProperty(dpy, win, atomWindowType, XA_ATOM, 32,
-                  PropModeReplace, @atomDock, 1);
-
-  atomState := XInternAtom(dpy, '_NET_WM_STATE', False);
-  atomSticky := XInternAtom(dpy, '_NET_WM_STATE_STICKY', False);
-  XChangeProperty(dpy, win, atomState, XA_ATOM, 32,
-                  PropModeReplace, @atomSticky, 1);
-
-  layerAtom := XInternAtom(dpy, '_WIN_LAYER', False);
-  layer := 6;
-  XChangeProperty(dpy, win, layerAtom, XA_CARDINAL, 32,
-                  PropModeReplace, @layer, 1);
-
-  XFlush(dpy);
-end;
-
-{$ENDIF}
-
-procedure TForm1.FormShow(Sender: TObject);
-begin
-  {$IFDEF LCLGTK2}
-  InstallDockHints(Self);
-  {$ENDIF}
 end;
 
 end.
