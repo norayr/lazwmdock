@@ -1,0 +1,10 @@
+object Form1: TForm1
+  Left = 1863
+  Height = 240
+  Top = 433
+  Width = 320
+  Caption = 'Form1'
+  LCLVersion = '4.2.0.0'
+  OnCreate = FormCreate
+  OnShow = FormShow
+end
